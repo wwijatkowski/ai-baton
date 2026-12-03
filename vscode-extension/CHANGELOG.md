@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.6 (preview)
+
+- Claude Code conversations are measured against Claude Code's auto-compact window, where it compacts the conversation, instead of the model's whole window. Since Claude Code 2.1.334 that window is about 400k tokens on most 1M models ("Autocompact now defaults to 400k tokens"), so a conversation showed about 37% of 1M just before it was compacted and the context warning (default 50%) never came. The card now shows, for example, "Context 300k of 400k" with "auto-compact window ~400k". AI Baton reads the window the way Claude Code resolves it: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, then your settings (`/autocompact` or **Keep 1M** saves there; managed, project and user settings), then Claude Code's tuned default ("~" when inferred). With auto-compaction turned off, or a 1M window kept, the model's window is used as before. A `--autocompact` flag given when starting Claude Code is not saved anywhere and cannot be seen.
+
 ## 0.5.5 (preview)
 
 - In a folder not set up with **Initialize project** yet, the agent cards list only that folder's conversations; before, they listed the recent conversations of every project. Project usage counts only that folder too, and after switching folders the previous folder's conversations are no longer shown while the new ones load.

@@ -10,6 +10,7 @@ agent shows for the chat, never message text. Codex keeps its titles in ~/.codex
 import json
 import os
 import re
+import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -21,6 +22,7 @@ SOURCES = {
     'codex': (Path.home() / '.codex' / 'sessions', 'rollout-*.jsonl'),
 }
 CLAUDE_CONFIG = Path.home() / '.claude.json'
+CLAUDE_USER_SETTINGS = Path.home() / '.claude' / 'settings.json'
 CODEX_TITLES = Path.home() / '.codex' / 'session_index.jsonl'
 MAX_TITLE = 120
 TITLE_KINDS = ('custom-title', 'ai-title')  # Claude's records; one the user gave wins.
@@ -37,6 +39,13 @@ CLAUDE_WINDOWS = {
                      'claude-sonnet-4'), 200_000),
 }
 DATED = re.compile(r'^(.*?)(?:-\d{8})?$')
+# Claude Code compacts a conversation at its auto-compact window, which can be smaller than the model's: set with
+# /autocompact (saved as modelSettings.<model>.autoCompactWindow), autoCompactWindow or CLAUDE_CODE_AUTO_COMPACT_WINDOW,
+# or "auto": the size Anthropic tunes per model (about 400k on 1M models since 2.1.334, rolled out gradually).
+MIN_COMPACT_WINDOW = 100_000
+LOWER_AUTO_WINDOW = 400_000
+TOKEN_COUNT = re.compile(r'^(?:(\d+(?:_\d+)*(?:\.\d+)?(?:e\+?\d+)?)|(\d+(?:\.\d+)?)([km]))$')
+MAX_TOKENS = 2 ** 53 - 1  # Claude Code's own bound (JavaScript's safe integers); the model's window caps it anyway.
 # A Codex compaction record holds the whole kept history; only its time is needed, read without decoding it.
 CODEX_COMPACTED = re.compile(rb'^\{"timestamp":"([^"]+)",(?:"ordinal":\d+,)?"type":"compacted"')
 
@@ -262,6 +271,129 @@ def claude_window(model):
     return CLAUDE_WINDOWS.get(DATED.match(model or '').group(1))
 
 
+def model_key(model):
+    """The canonical model name Claude Code keys its per-model settings by: no date, no [1m]."""
+    return DATED.match(re.sub(r'\[1m\]$', '', str(model or ''), flags=re.I)).group(1)
+
+
+def env_window(value):
+    """CLAUDE_CODE_AUTO_COMPACT_WINDOW as Claude Code reads it: tokens, "200k" or "1M"; under 100k counts as 100k.
+    Anything else is None (ignored)."""
+    match = TOKEN_COUNT.match(value.strip().lower()) if isinstance(value, str) else None
+    if not match or len(match.group(0)) > 40:
+        return None
+    plain, digits, suffix = match.groups()
+    number = float(plain.replace('_', '')) if plain else round(float(digits) * {'k': 1_000, 'm': 1_000_000}[suffix])
+    if not 0 < number <= MAX_TOKENS:  # Also inf.
+        return None
+    return max(int(number), MIN_COMPACT_WINDOW)
+
+
+def setting_window(value, per_model=False):
+    """autoCompactWindow in a settings file: a whole number of tokens, at least 100k; "auto" only per model."""
+    if per_model and value == 'auto':
+        return 'auto'
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value in (float('inf'),
+                                                                                                   float('-inf')):
+        return None
+    return int(value) if MIN_COMPACT_WINDOW <= value <= MAX_TOKENS and value == int(value) else None
+
+
+def truthy(value):
+    return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+MANAGED_SETTINGS = {'darwin': Path('/Library/Application Support/ClaudeCode'),
+                    'win32': Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'ClaudeCode'}.get(
+    sys.platform, Path('/etc/claude-code'))
+
+
+def merged(base, extra):
+    """`extra` laid over `base`, nested objects merged key by key (as Claude Code merges managed drop-ins)."""
+    out = dict(base)
+    for key, value in extra.items():
+        out[key] = merged(out[key], value) if isinstance(value, dict) and isinstance(out.get(key), dict) else value
+    return out
+
+
+def managed_settings(read=read_json):
+    """The managed (organization) settings, which beat every other settings file: managed-settings.json, then the
+    drop-ins in managed-settings.d in name order, merged into one."""
+    try:
+        drop_ins = sorted((p for p in (MANAGED_SETTINGS / 'managed-settings.d').glob('*.json')
+                           if not p.name.startswith('.')), key=lambda p: p.name)  # By name, case-sensitive.
+    except OSError:
+        drop_ins = []
+    found = None
+    for path in [MANAGED_SETTINGS / 'managed-settings.json'] + drop_ins:
+        data = read(path, None)
+        if isinstance(data, dict):
+            found = merged(found or {}, data)
+    return found
+
+
+def compact_window(model, cwd, read=read_json):
+    """Claude Code's auto-compact window for `model` in folder `cwd`, as (tokens, how it is known) or (None, None)
+    when it is the model's own window. `how`: 'set' when configured, 'tuned' when inferred from what Claude Code
+    keeps on disk. Order as in Claude Code: auto-compaction turned off; the environment variable; settings (managed,
+    local project, project, user; in one file the model's own entry before the general one; "auto" ends the search);
+    then the tuned size. A --autocompact flag or --settings given at start are not saved anywhere and cannot be seen."""
+    files = [Path(cwd) / '.claude' / name for name in ('settings.local.json', 'settings.json')] if cwd else []
+    settings = [managed_settings(read)] + [read(path, None) for path in files + [CLAUDE_USER_SETTINGS]]
+    settings = [data for data in settings if isinstance(data, dict)]
+    config = read(CLAUDE_CONFIG, None)
+    config = config if isinstance(config, dict) else {}
+    env = dict(os.environ)
+    for data in reversed(settings):  # Settings' env replaces the inherited one; a stronger file replaces a weaker.
+        if isinstance(data.get('env'), dict):
+            env.update({k: v for k, v in data['env'].items() if isinstance(v, str)})
+    enabled = next((data['autoCompactEnabled'] for data in settings if isinstance(data.get('autoCompactEnabled'), bool)),
+                   config.get('autoCompactEnabled'))
+    if enabled is False or truthy(env.get('DISABLE_AUTO_COMPACT')) or truthy(env.get('DISABLE_COMPACT')):
+        return None, None
+    found = env_window(env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW') or None)
+    if found:
+        return found, 'set'
+    key = model_key(model)
+    for data in settings:
+        per_model = data.get('modelSettings') if isinstance(data.get('modelSettings'), dict) else {}
+        # The canonical name's own entry first, then the first one in the file that names the same model another
+        # way ([1m], dated); an entry without a window (only an effort level, say) does not count.
+        entries = [k for k, v in per_model.items()
+                   if model_key(k) == key and isinstance(v, dict) and 'autoCompactWindow' in v]
+        entries.sort(key=lambda k: k != key)  # Stable: aliases keep the file's order.
+        value = setting_window(per_model[entries[0]]['autoCompactWindow'], per_model=True) if entries else None
+        if value is None:
+            value = setting_window(data.get('autoCompactWindow'))
+        if value == 'auto':
+            break
+        if value:
+            return value, 'set'
+    tuned = config.get('autoCompactWindowsCache')
+    tuned = tuned.get(key) if isinstance(tuned, dict) else None
+    tuned = setting_window(tuned.get('default') if isinstance(tuned, dict) else tuned)
+    if isinstance(tuned, int):
+        return tuned, 'tuned'
+    # The tuned size itself stays in Claude Code's memory. Its one-time notice ("Autocompact now defaults to 400k
+    # tokens") leaves lowerAutoWindowAskedOf behind whatever the answer: then "auto" means about 400k on 1M models.
+    if config.get('lowerAutoWindowAskedOf') and claude_window(model) == 1_000_000:
+        return LOWER_AUTO_WINDOW, 'tuned'
+    return None, None
+
+
+def shown_window(agent, context, read=read_json):
+    """What a conversation's context is measured against, and how its window is known: for Claude its auto-compact
+    window when smaller than the model's ('set' or 'tuned'), else the model's window (None). A tuned window the
+    conversation already passed was a wrong guess: the model's is used. A set one stays, the bar full. A model window
+    the conversation passed is wrong too: no window then."""
+    model = context.get('window') or (claude_window(context.get('model')) if agent == 'claude' else None)
+    if agent == 'claude':
+        compact, how = compact_window(context.get('model'), context.get('cwd'), read)
+        if compact and (not model or compact < model) and (how == 'set' or context['tokens'] <= compact):
+            return compact, how
+    return (model if model and context['tokens'] <= model else None), None
+
+
 def codex_titles(limit=MAX_TITLE):
     """Codex chat titles by conversation id; the file is small and rewritten by Codex, so it is read each time.
     Anything damaged is skipped: a title is never worth losing the rest of the report."""
@@ -331,16 +463,22 @@ def contexts(cache, inside=None, hours=CONTEXT_HOURS, titles=None):
         if key not in found or found[key][0] < last:
             found[key] = (last, at, entry['agent'], context)
     titles = chat_titles(cache) if titles is None else titles
+    files = {}
+
+    def read(path, default):  # Each settings file at most once per report.
+        if path not in files:
+            files[path] = read_json(path, None)
+        return default if files[path] is None else files[path]
+
     shown = []
     for last, at, agent, context in found.values():
         if context.get('unattended') or last < since or (inside and not inside(context.get('cwd'))):
             continue
-        window = context.get('window') or (claude_window(context.get('model')) if agent == 'claude' else None)
-        if window and context['tokens'] > window:
-            window = None
+        window, compacts = shown_window(agent, context, read)
         title = titles.get(context.get('session'), (None, None))[0]
         shown.append({'agent': agent, 'session': context.get('session'), 'title': title, 'cwd': context.get('cwd') or '',
                       'model': context.get('model'), 'tokens': context['tokens'], 'window': window, 'at': at,
+                      'auto_compact': compacts,
                       'compactions': context.get('compactions', 0), 'compacted': 'compacted_at' in context,
                       'last': last})
     return sorted(shown, key=lambda item: item['last'], reverse=True)

@@ -52,6 +52,9 @@ class ContextTest(unittest.TestCase):
                                                          'codex': (self.codex, 'rollout-*.jsonl')}),
                    mock.patch.object(usage, 'CACHE', self.tmp / 'cache.json'),
                    mock.patch.object(usage, 'CLAUDE_CONFIG', self.tmp / 'none.json'),
+                   mock.patch.object(usage, 'CLAUDE_USER_SETTINGS', self.tmp / 'settings.json'),
+                   mock.patch.object(usage, 'MANAGED_SETTINGS', self.tmp / 'managed'),
+                   mock.patch.dict(os.environ, {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': ''}),
                    mock.patch.object(usage, 'CODEX_TITLES', self.tmp / 'session_index.jsonl')]
         for patch in patches:
             patch.start()
@@ -172,6 +175,112 @@ class ContextTest(unittest.TestCase):
         # No window for an unknown model, nor for one past its table entry (the table must be wrong then).
         self.assertEqual(windows, {'c1': None, 'b': None, 'c': 1_000_000})
         self.assertEqual({c['session'] for c in self.contexts(project=P)}, {'c1', 'b'})
+
+    def test_claude_auto_compact_window(self):
+        project = self.tmp / 'proj'
+        (project / '.claude').mkdir(parents=True)
+        self.write(self.claude / '-proj' / 'c1.jsonl', [claude_call(5, 'm1', 1, 300_000, cwd=str(project))])
+        shown = lambda: [(c['window'], c['auto_compact']) for c in self.contexts()]
+        put = lambda path, data: path.write_text(json.dumps(data))
+        config, user = self.tmp / 'none.json', self.tmp / 'settings.json'
+        local, shared = project / '.claude' / 'settings.local.json', project / '.claude' / 'settings.json'
+        # Nothing set and no tuned size known: the model's window.
+        self.assertEqual(shown(), [(1_000_000, None)])
+        # Claude Code showed its "Autocompact now defaults to 400k" notice: auto is ~400k on 1M models only.
+        put(config, {'lowerAutoWindowAskedOf': ['account']})
+        self.assertEqual(shown(), [(400_000, 'tuned')])
+        self.assertEqual(usage.compact_window('claude-haiku-4-5', None), (None, None))
+        # A tuned size Claude Code caches for the model wins over that guess.
+        put(config, {'lowerAutoWindowAskedOf': ['a'], 'autoCompactWindowsCache': {'claude-opus-5-5': {'default': 350_000}}})
+        self.assertEqual(shown(), [(350_000, 'tuned')])
+        # /autocompact's per-model choice beats the general setting in the same file; the canonical key beats [1m].
+        put(user, {'autoCompactWindow': 200_000,
+                   'modelSettings': {'claude-opus-5-5[1m]': {'autoCompactWindow': 300_000},
+                                     'claude-opus-5-5': {'autoCompactWindow': 500_000}}})
+        self.assertEqual(shown(), [(500_000, 'set')])
+        # Settings take numbers only: a "600k" string is ignored, so the general 200k applies (passed: bar full).
+        put(user, {'autoCompactWindow': 200_000, 'modelSettings': {'claude-opus-5-5': {'autoCompactWindow': '600k'}}})
+        self.assertEqual(shown(), [(200_000, 'set')])
+        # The project beats the user; its per-model "auto" ends the search at the tuned size.
+        put(shared, {'modelSettings': {'claude-opus-5-5': {'autoCompactWindow': 'auto'}}})
+        self.assertEqual(shown(), [(350_000, 'tuned')])
+        # "Keep 1M" (1M is the model's window): no auto-compact window of its own.
+        put(local, {'modelSettings': {'claude-opus-5-5': {'autoCompactWindow': 1_000_000}}})
+        self.assertEqual(shown(), [(1_000_000, None)])
+        # The environment variable beats every setting, also from a settings file's env; under 100k counts as 100k.
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '450k'}):
+            self.assertEqual(shown(), [(450_000, 'set')])
+        put(user, {'env': {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '250'}})
+        self.assertEqual(usage.compact_window('claude-opus-5-5', str(project)), (100_000, 'set'))
+        # A set window the conversation passed stays (the bar is full); a tuned one passed was a wrong guess.
+        self.assertEqual(shown(), [(100_000, 'set')])
+        put(user, {}), put(local, {})
+        put(config, {'lowerAutoWindowAskedOf': ['a'], 'autoCompactWindowsCache': {'claude-opus-5-5': 250_000}})
+        self.assertEqual(shown(), [(1_000_000, None)])
+        # Auto-compaction turned off (/config, settings or environment): the model's window.
+        put(config, {'lowerAutoWindowAskedOf': ['a'], 'autoCompactEnabled': False})
+        self.assertEqual(shown(), [(1_000_000, None)])
+        put(config, {'lowerAutoWindowAskedOf': ['a']})
+        with mock.patch.dict(os.environ, {'DISABLE_AUTO_COMPACT': '1'}):
+            self.assertEqual(shown(), [(1_000_000, None)])
+        put(user, {'autoCompactEnabled': False})
+        self.assertEqual(shown(), [(1_000_000, None)])
+        put(user, {})
+        self.assertEqual(shown(), [(400_000, 'tuned')])
+
+    def test_auto_compact_env_managed_and_aliases(self):
+        put = lambda path, data: (path.parent.mkdir(parents=True, exist_ok=True), path.write_text(json.dumps(data)))
+        window = lambda: usage.compact_window('claude-opus-5-5', None)
+        # Settings' env replaces the inherited variable, both ways.
+        put(self.tmp / 'settings.json', {'env': {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '600k', 'DISABLE_AUTO_COMPACT': '0'}})
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '200k', 'DISABLE_AUTO_COMPACT': '1'}):
+            self.assertEqual(window(), (600_000, 'set'))
+        # Managed settings beat the user's, merged with their drop-ins: the model's 300k beats a drop-in's general 200k.
+        managed = self.tmp / 'managed'
+        put(managed / 'managed-settings.json', {'modelSettings': {'claude-opus-5-5': {'autoCompactWindow': 300_000}}})
+        put(managed / 'managed-settings.d' / '10-team.json', {'autoCompactWindow': 200_000})
+        put(managed / 'managed-settings.d' / '.hidden.json', {'modelSettings': {'claude-opus-5-5': {'autoCompactWindow': 'x'}}})
+        put(self.tmp / 'settings.json', {'autoCompactWindow': 500_000})
+        self.assertEqual(window(), (300_000, 'set'))
+        put(managed / 'managed-settings.d' / '20-later.json', {'modelSettings': {'claude-opus-5-5': {'effortLevel': 'high'}}})
+        self.assertEqual(window(), (300_000, 'set'))  # Nested objects merge: the window stays.
+        shutil.rmtree(managed)
+        # A canonical entry without a window does not hide an alias entry that has one.
+        put(self.tmp / 'settings.json', {'modelSettings': {'claude-opus-5-5': {'effortLevel': 'high'},
+                                                           'claude-opus-5-5[1m]': {'autoCompactWindow': 600_000},
+                                                           'claude-opus-5-5-20261101': {'autoCompactWindow': 300_000}}})
+        self.assertEqual(window(), (600_000, 'set'))  # Among aliases, the first in the file.
+        # Managed drop-ins apply in case-sensitive name order on every system: "B…" before "a…".
+        put(managed / 'managed-settings.d' / 'a-team.json', {'autoCompactWindow': 250_000})
+        put(managed / 'managed-settings.d' / 'B-policy.json', {'autoCompactWindow': 350_000})
+        self.assertEqual(window(), (250_000, 'set'))
+
+    def test_auto_compact_bad_input_and_reads(self):
+        # Damaged or odd values are ignored, never break the report.
+        for value in ('1e400', '9' * 400, 'nan', 'lots', '-5', '0', None, 7):
+            self.assertIsNone(usage.env_window(value), value)
+        for value in (float('nan'), float('inf'), 1e400, 50_000, 400_000.5, True, '500k', 'auto', [1], 10 ** 30):
+            self.assertIsNone(usage.setting_window(value), value)
+        self.assertEqual(usage.setting_window('auto', per_model=True), 'auto')
+        self.assertEqual([usage.env_window(v) for v in ('1M', ' 200K ', '99k', '4e5', '400_000', '2e15', '400.0009k')],
+                         [1_000_000, 200_000, 100_000, 400_000, 400_000, 2 * 10 ** 15, 400_001])
+        self.assertEqual(usage.setting_window(5_000_000), 5_000_000)  # Above the model's window: capped to it later.
+        for config in ([1, 2], 'text', {'autoCompactWindowsCache': [1], 'lowerAutoWindowAskedOf': None},
+                       {'autoCompactWindowsCache': {'claude-opus-5-5': '400k'}}):
+            (self.tmp / 'none.json').write_text(json.dumps(config))
+            (self.tmp / 'settings.json').write_text(json.dumps({'modelSettings': [1], 'env': 'x',
+                                                                'autoCompactWindow': 1e300}))
+            self.assertEqual(usage.compact_window('claude-opus-5-5', str(self.tmp)), (None, None))
+        # Each settings file is read once per report, however many conversations.
+        for n in range(3):
+            self.write(self.claude / '-p' / f'c{n}.jsonl', [claude_call(5, f'm{n}', 1, 1000, sessionId=f's{n}')])
+        reads = []
+        real = usage.read_json
+        with mock.patch.object(usage, 'read_json', lambda path, default=None: reads.append(path) or real(path, default)):
+            self.assertEqual(len(self.contexts()), 3)
+        settings = [path for path in reads if 'settings' in str(path)]  # (Plan limits read ~/.claude.json apart.)
+        self.assertTrue(settings)
+        self.assertEqual(len(settings), len(set(settings)))
 
     def test_chat_titles(self):
         # Claude: the generated title, replaced by one the user gave; Codex: its index, where later lines are renames.

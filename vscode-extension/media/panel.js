@@ -200,7 +200,11 @@
     const shown = list.filter((c) => keep.has(c));
     const rows = shown.map((c) => {
       const pct = share(c);
-      const meta = [c.model, ago(c.at), c.compactions && `compacted ${c.compactions}×`].filter(Boolean).join(' · ');
+      // Claude's auto-compact window can be smaller than the model's: the bar then fills up to it. 'tuned' is
+      // Anthropic's default for the model, inferred from what Claude Code keeps on disk; 'set' is configured.
+      const compactNote = c.auto_compact && `auto-compact window ${c.auto_compact === 'tuned' ? '~' : ''}${fmt(c.window)}`;
+      const meta = [c.model, ago(c.at), compactNote,
+        c.compactions && `compacted ${c.compactions}×`].filter(Boolean).join(' · ');
       const fill = pct >= 90 ? 'var(--bad)' : warns(c) || (limit && pct >= limit) ? 'var(--warn)' : 'var(--ok)';
       const name = chatName(c.title, c.session);
       return h('div', { class: 'chat', title: [c.title, c.session && `Conversation ${c.session}`, c.cwd].filter(Boolean).join('\n') },
