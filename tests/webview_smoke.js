@@ -227,6 +227,11 @@ panel.send({ type: 'state', state: withContexts([context({ session: 's4', window
 if (contextWarning() || !chat('Fix the login').textContent.includes('Context 300k') || chat('Fix the login').all().some((e) => e.className === 'track')) {
   failures.push('panel: unknown window not shown as a plain number');
 }
+panel.send({ type: 'state', state: withContexts([context({ session: 's6', window: 400000, auto_compact: 'tuned', tokens: 300000 })]), root: '/p' });
+if (!chat('Fix the login').textContent.includes('Context 300k of 400k') || !claudeCard().textContent.includes('auto-compact window ~400k')
+  || !chat('Fix the login').textContent.includes('75%')) {
+  failures.push('panel: an auto-compact window is not what the bar measures against');
+}
 panel.send({ type: 'state', state: withContexts([context({ session: 's5', compacted: true, compactions: 2 })]), root: '/p' });
 if (contextWarning() || !claudeCard().textContent.includes('just compacted') || !claudeCard().textContent.includes('compacted 2×')) {
   failures.push('panel: a just compacted conversation is not shown as such');
