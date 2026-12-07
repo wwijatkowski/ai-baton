@@ -97,6 +97,13 @@ def main():
                           str(ROOT / 'bin' / 'baton'), 'mcp', '--agent', 'copilot'], cwd=project, env=env,
                          capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120)
     check(run.returncode == 0, f'claude mcp add: {run.stdout}{run.stderr}')
+    # Since Claude Code 2.1.337 `mcp list` checks servers only in a folder the user trusted ("Not checked (folder not
+    # trusted)"): accept its trust dialog for the project the way the interactive `claude` does.
+    config = home / '.claude' / '.claude.json'
+    settings = json.loads(config.read_text(encoding='utf-8'))
+    for key in {str(project), project.as_posix(), str(project.resolve()), project.resolve().as_posix()}:
+        settings.setdefault('projects', {}).setdefault(key, {})['hasTrustDialogAccepted'] = True
+    config.write_text(json.dumps(settings, indent=2), encoding='utf-8')
     run = subprocess.run([claude, 'mcp', 'list'], cwd=project, env=env, capture_output=True, text=True,
                          encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL, timeout=120)
     check('Connected' in run.stdout and 'Failed' not in run.stdout, f'claude mcp list: {run.stdout}{run.stderr}')
