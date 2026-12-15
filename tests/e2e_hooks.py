@@ -1,7 +1,7 @@
 """The real Claude Code and Codex CLIs run AI Baton's installed memory hooks, on any system, without an account.
 
 Both agents run their SessionStart and UserPromptSubmit hooks before they call a model, so a prompt in a throwaway
-home with no login (Claude gets an invalid API key) still exercises everything up to the model call: the hook
+home with no login (both get an invalid API key) still exercises everything up to the model call: the hook
 commands as written to the agents' settings (on Windows: Claude's exec form, Codex through cmd.exe), Codex's hook
 approval as `baton hook-status` reports it, and checkpoints reaching the other agent's context and the same agent's
 next conversation. No tokens are
@@ -29,7 +29,9 @@ def main():
     project.mkdir()
     # Nothing of the real user's: settings, sessions and logins all live in the throwaway home.
     env = {**os.environ, 'HOME': str(home), 'USERPROFILE': str(home), 'CODEX_HOME': str(home / '.codex'),
-           'CLAUDE_CONFIG_DIR': str(home / '.claude'), 'ANTHROPIC_API_KEY': 'sk-ant-invalid-for-baton-tests'}
+           'CLAUDE_CONFIG_DIR': str(home / '.claude'), 'ANTHROPIC_API_KEY': 'sk-ant-invalid-for-baton-tests',
+           # Newer Codex (seen in 0.177.4) stops `codex exec` before any hook when it has no login at all.
+           'CODEX_API_KEY': 'sk-invalid-for-baton-tests'}
     env.pop('OPENAI_API_KEY', None)
     mem = project / '.agent-memory'
 
