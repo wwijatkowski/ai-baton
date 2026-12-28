@@ -9,27 +9,24 @@ on:
   schedule:
     - cron: '0 6 * * 1'  # Weekly: new Claude Code and Codex releases may change how hooks run.
 
+# macOS jobs use Intel: GitHub often has no free arm64 Macs (macos-latest) and cancels the jobs unstarted.
 jobs:
   test:
     # Every supported system, with the oldest supported Python (3.9, macOS system Python) and a current one.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
         python: ['3.9', '3.13']
         exclude:
           - os: windows-latest  # Windows needs 3.11+ (3.9 cannot start in the empty environment Codex gives hooks).
             python: '3.9'
           - os: ubuntu-latest  # setup-python has no 3.9 for Ubuntu 26.04 (ubuntu-latest since Nov 2026).
             python: '3.9'
-          - os: macos-latest  # Runs on Intel below.
-            python: '3.9'
         include:
           - os: windows-latest
             python: '3.11'
           - os: ubuntu-24.04
-            python: '3.9'
-          - os: macos-15-intel  # GitHub often has no free arm64 Macs (macos-latest); only the 3.13 job waits for one.
             python: '3.9'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
