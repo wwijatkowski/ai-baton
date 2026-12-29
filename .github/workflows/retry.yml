@@ -1,0 +1,60 @@
+name: Retry unstarted tests
+
+# GitHub sometimes has no free Macs: it cancels the jobs after 15 minutes and the whole run fails, though no test ran.
+# This reruns such jobs, an hour apart and at most 4 times. A job that started and failed is never rerun.
+on:
+  workflow_run:  # Always runs the version of this file on main.
+    workflows: [Tests]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    # Only the first attempt: the loop below follows the later ones itself.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Rerun the jobs that never got a runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: repos/${{ github.repository }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+        run: |
+          state() { gh api "$RUN" --jq '"\(.run_attempt) \(.status) \(.conclusion)"'; }
+          for attempt in 1 2 3 4; do
+            # Every failed job as "id started"; "incomplete" if one page does not hold all jobs.
+            jobs=$(gh api "$RUN/attempts/$attempt/jobs?per_page=100" --jq '
+              if (.jobs | length) < .total_count then "incomplete true" else
+              .jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+              | "\(.id) \((.runner_name // "") != "" or (.steps | length) > 0)" end')
+            if [ -z "$jobs" ]; then echo "No failed jobs: stopping."; exit 0; fi
+            while read -r id started; do
+              if [ "$started" = true ] || ! gh api "$REPO/check-runs/$id/annotations" --jq '.[].message' < /dev/null |
+                  grep 'not acquired by Runner' > /dev/null; then
+                echo "Attempt $attempt: job $id did not fail for lack of a runner. Leaving the result as it is."
+                exit 0
+              fi
+            done <<< "$jobs"
+            echo "Attempt $attempt: $(wc -l <<< "$jobs") jobs never got a runner. Retrying in an hour."
+            sleep 3600
+            if [ "$(state)" != "$attempt completed failure" ]; then echo "Rerun by hand: stopping."; exit 0; fi
+            gh api -X POST "$RUN/rerun-failed-jobs" --silent
+            echo "Started attempt $((attempt + 1))."
+            if [ "$attempt" -eq 4 ]; then echo "That was the last retry."; exit 0; fi
+            # At most 35 minutes a round, so that four rounds fit in the job's time limit.
+            for _ in {1..35}; do
+              sleep 60
+              now=$(state || true)
+              if [[ "$now" == *" completed "* && "$now" != "$attempt "* ]]; then break; fi
+            done
+            echo "Now: $now"
+            if [ "$now" != "$((attempt + 1)) completed failure" ]; then
+              echo "Passed, rerun by hand or still running: stopping."
+              exit 0
+            fi
+          done
