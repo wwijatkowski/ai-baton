@@ -1,0 +1,47 @@
+name: Retry unstarted tests
+
+# GitHub sometimes has no free Macs: it cancels the jobs after 15 minutes and the whole run fails, though no test ran.
+# This reruns such jobs, an hour apart and at most 4 times. A job that started and failed is never rerun.
+on:
+  workflow_run:  # Always runs the version of this file on main.
+    workflows: [Tests]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    # Only the first attempt: the loop below follows the later ones itself.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Rerun the jobs that never got a runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+        run: |
+          state() { gh api "$RUN" --jq '"\(.run_attempt) \(.status) \(.conclusion)"'; }
+          for attempt in 1 2 3 4; do
+            counts=$(gh api "$RUN/jobs?per_page=100" --jq '
+              [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+              | "\(length) \(map(select((.runner_name // "") == "" and (.steps | length) == 0)) | length)"')
+            read -r failed unstarted <<< "$counts"
+            echo "Attempt $attempt: $failed jobs failed, $unstarted of them never started."
+            if [ "$failed" -eq 0 ] || [ "$failed" -ne "$unstarted" ]; then
+              echo "Not only missing runners: leaving the result as it is."
+              exit 0
+            fi
+            sleep 3600
+            if [ "$(state)" != "$attempt completed failure" ]; then
+              echo "Someone else has rerun it: stopping."
+              exit 0
+            fi
+            gh api -X POST "$RUN/rerun-failed-jobs" --silent
+            until now=$(state || true); [[ "$now" == "$((attempt + 1)) completed "* ]]; do sleep 60; done
+            echo "Result: $now"
+            if [[ "$now" != *" failure" ]]; then exit 0; fi
+          done
+          echo "Still no runners after 4 retries: giving up."
