@@ -9,6 +9,7 @@ on:
 
 permissions:
   actions: write
+  checks: read
 
 jobs:
   retry:
@@ -21,27 +22,39 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: repos/${{ github.repository }}
           RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
         run: |
           state() { gh api "$RUN" --jq '"\(.run_attempt) \(.status) \(.conclusion)"'; }
           for attempt in 1 2 3 4; do
-            counts=$(gh api "$RUN/jobs?per_page=100" --jq '
-              [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
-              | "\(length) \(map(select((.runner_name // "") == "" and (.steps | length) == 0)) | length)"')
-            read -r failed unstarted <<< "$counts"
-            echo "Attempt $attempt: $failed jobs failed, $unstarted of them never started."
-            if [ "$failed" -eq 0 ] || [ "$failed" -ne "$unstarted" ]; then
-              echo "Not only missing runners: leaving the result as it is."
-              exit 0
-            fi
+            # Every failed job as "id started"; "incomplete" if one page does not hold all jobs.
+            jobs=$(gh api "$RUN/attempts/$attempt/jobs?per_page=100" --jq '
+              if (.jobs | length) < .total_count then "incomplete true" else
+              .jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+              | "\(.id) \((.runner_name // "") != "" or (.steps | length) > 0)" end')
+            if [ -z "$jobs" ]; then echo "No failed jobs: stopping."; exit 0; fi
+            while read -r id started; do
+              if [ "$started" = true ] || ! gh api "$REPO/check-runs/$id/annotations" --jq '.[].message' < /dev/null |
+                  grep 'not acquired by Runner' > /dev/null; then
+                echo "Attempt $attempt: job $id did not fail for lack of a runner. Leaving the result as it is."
+                exit 0
+              fi
+            done <<< "$jobs"
+            echo "Attempt $attempt: $(wc -l <<< "$jobs") jobs never got a runner. Retrying in an hour."
             sleep 3600
-            if [ "$(state)" != "$attempt completed failure" ]; then
-              echo "Someone else has rerun it: stopping."
+            if [ "$(state)" != "$attempt completed failure" ]; then echo "Rerun by hand: stopping."; exit 0; fi
+            gh api -X POST "$RUN/rerun-failed-jobs" --silent
+            echo "Started attempt $((attempt + 1))."
+            if [ "$attempt" -eq 4 ]; then echo "That was the last retry."; exit 0; fi
+            # At most 35 minutes a round, so that four rounds fit in the job's time limit.
+            for _ in {1..35}; do
+              sleep 60
+              now=$(state || true)
+              if [[ "$now" == *" completed "* && "$now" != "$attempt "* ]]; then break; fi
+            done
+            echo "Now: $now"
+            if [ "$now" != "$((attempt + 1)) completed failure" ]; then
+              echo "Passed, rerun by hand or still running: stopping."
               exit 0
             fi
-            gh api -X POST "$RUN/rerun-failed-jobs" --silent
-            until now=$(state || true); [[ "$now" == "$((attempt + 1)) completed "* ]]; do sleep 60; done
-            echo "Result: $now"
-            if [[ "$now" != *" failure" ]]; then exit 0; fi
           done
-          echo "Still no runners after 4 retries: giving up."
