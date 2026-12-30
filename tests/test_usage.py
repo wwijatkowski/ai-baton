@@ -53,6 +53,7 @@ class ContextTest(unittest.TestCase):
                    mock.patch.object(usage, 'CACHE', self.tmp / 'cache.json'),
                    mock.patch.object(usage, 'CLAUDE_CONFIG', self.tmp / 'none.json'),
                    mock.patch.object(usage, 'CLAUDE_USER_SETTINGS', self.tmp / 'settings.json'),
+                   mock.patch.object(usage, 'CLAUDE_CATALOG', self.tmp / 'catalog'),
                    mock.patch.object(usage, 'MANAGED_SETTINGS', self.tmp / 'managed'),
                    mock.patch.dict(os.environ, {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': ''}),
                    mock.patch.object(usage, 'CODEX_TITLES', self.tmp / 'session_index.jsonl')]
@@ -172,8 +173,9 @@ class ContextTest(unittest.TestCase):
         self.write(self.claude / '-work-q' / 'c.jsonl', [claude_call(3, 'c1', 1, 10, sessionId='c', cwd=Q)])
         self.write(self.claude / '-work-p' / 'd.jsonl', [claude_call(60 * 30, 'd1', 1, 10, sessionId='d')])
         windows = {c['session']: c['window'] for c in self.contexts()}
-        # No window for an unknown model, nor for one past its table entry (the table must be wrong then).
-        self.assertEqual(windows, {'c1': None, 'b': None, 'c': 1_000_000})
+        # No window for an unknown model.
+        # b passed its listed 200k, so the next known size is used.
+        self.assertEqual(windows, {'c1': None, 'b': 1_000_000, 'c': 1_000_000})
         self.assertEqual({c['session'] for c in self.contexts(project=P)}, {'c1', 'b'})
 
     def test_claude_auto_compact_window(self):
@@ -331,17 +333,77 @@ class ContextTest(unittest.TestCase):
         report = usage.summarize(days=7)
         self.assertEqual((report['titles'], report['agents']['codex']['today']['input']), ({'x1': 'Good'}, 2000))
 
+    def test_new_model_gets_the_lower_auto_window(self):
+        # Reported with Opus 5.6: 204k tokens without a limit, a bar or a warning, as the model was not in the table.
+        files = {usage.CLAUDE_CONFIG: {'lowerAutoWindowAskedOf': ['a']}}
+        context = {'model': 'claude-opus-5-6', 'tokens': 204_000, 'cwd': None}
+        with mock.patch.dict(usage.os.environ, {}, clear=True):
+            self.assertEqual(usage.shown_window('claude', context, lambda path, default: files.get(path, default)),
+                             (400_000, 'tuned'))
+            self.assertEqual(usage.shown_window('claude', context, lambda path, default: default), (1_000_000, None))
+
     def test_claude_window_table(self):
-        self.assertEqual(usage.claude_window('claude-haiku-4-5'), 200_000)
-        self.assertEqual(usage.claude_window('claude-sonnet-4-5-20250929'), 200_000)
-        self.assertEqual(usage.claude_window('claude-sonnet-5-5'), 1_000_000)
-        self.assertEqual(usage.claude_window('claude-haiku-5-5'), 1_000_000)
-        self.assertEqual(usage.claude_window('claude-sonnet-4-20250514'), 200_000)
-        # Unknown ids, even of a known family, get no window rather than a guess.
-        self.assertIsNone(usage.claude_window('claude-opus-unrecognized'))
-        self.assertIsNone(usage.claude_window('claude-opus-6'))
-        self.assertIsNone(usage.claude_window('gpt-6.1-sol'))
-        self.assertIsNone(usage.claude_window(None))
+        for model in ('claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-2', 'claude-mythos-5-2'):
+            self.assertEqual(usage.CLAUDE_WINDOWS.get(model), 1_000_000)  # Listed, not only estimated.
+        for model, size in {'claude-haiku-4-5': 200_000, 'claude-sonnet-4-5-20250929': 200_000,
+                            'claude-sonnet-5-5': 1_000_000, 'claude-haiku-5-5': 1_000_000,
+                            'claude-sonnet-4-20250514': 200_000,
+                            # Not listed: like the closest older version of the family.
+                            'claude-opus-5-99': 1_000_000, 'claude-opus-6-20270101': 1_000_000,
+                            'claude-opus-4-9': 1_000_000, 'claude-haiku-4-6': 200_000,
+                            # Nothing older of that family is known.
+                            'claude-opus-3': None, 'claude-novel-6': None, 'claude-opus-unrecognized': None,
+                            'gpt-6.1-sol': None, None: None}.items():
+            self.assertEqual(usage.claude_window(model), size, model)
+
+    def catalog(self, name, fetched, windows):
+        path = self.tmp / 'catalog' / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({'fetchedAt': fetched, 'catalog': {'config': {'models': [
+            {'id': model, 'runtime': {'max_input_tokens': size}} for model, size in windows.items()]}}}))
+
+    def test_claude_window_from_claude_codes_model_list(self):
+        # The newest list wins, whatever the file names; the list beats the table; its models count as known versions.
+        self.catalog('a.json', 200, {'claude-novel-6': 2_000_000, 'claude-haiku-4-5-20251001': 300_000})
+        self.catalog('b.json', 100, {'claude-novel-6': 500_000, 'claude-opus-7': 3_000_000})
+        for model, size in {'claude-novel-6': 2_000_000, 'claude-novel-6-1': 2_000_000, 'claude-haiku-4-5': 300_000,
+                            'claude-opus-7': 3_000_000, 'claude-opus-5-6': 1_000_000}.items():
+            self.assertEqual(usage.claude_window(model), size, model)
+
+    def test_damaged_model_list(self):
+        self.catalog('bad-sizes.json', 'x', {'claude-opus-5-6': '1M', 'claude-opus-5-5': True, 'claude-opus-5': -1})
+        for name, text in {'a': '{', 'b': '[]', 'c': '{"catalog": null}', 'd': '{"catalog": {"config": {"models": 5}}}',
+                           'e': '{"catalog": {"config": {"models": [1, null, {}, {"runtime": 3}]}}}'}.items():
+            (self.tmp / 'catalog' / f'{name}.json').write_text(text)
+        (self.tmp / 'catalog' / 'f.json').write_text('[' * 100_000)
+        self.catalog('g.json', 1, {'claude-opus-5\n-6': 5, '': 5})
+        self.assertEqual(usage.catalog_windows(), {})
+        self.assertEqual(usage.claude_window('claude-opus-5-6'), 1_000_000)
+
+    def test_list_without_a_valid_date_is_the_oldest(self):
+        self.catalog('a.json', 200, {'claude-novel-6': 2_000_000})
+        self.catalog('b.json', float('nan'), {'claude-novel-6': 1})
+        self.catalog('c.json', 100, {'claude-novel-6': 2})
+        self.catalog('d.json', True, {'claude-novel-6': 3})
+        self.assertEqual(usage.claude_window('claude-novel-6'), 2_000_000)
+
+    def test_passed_window_steps_up_to_the_next_known_size(self):
+        self.catalog('a.json', 1, {'claude-novel-6': 300_000, 'claude-novel-7': 2_000_000})
+        shown = lambda model, tokens: usage.shown_window('claude', {'model': model, 'tokens': tokens, 'cwd': None})[0]
+        self.assertEqual(shown('claude-haiku-4-5', 204_000), 300_000)
+        self.assertEqual(shown('claude-opus-5-6', 1_100_000), 2_000_000)
+        self.assertIsNone(shown('claude-opus-5-6', 2_100_000))
+
+    def test_passed_estimate_does_not_hide_the_configured_window(self):
+        context = {'model': 'claude-haiku-4-6', 'tokens': 204_000, 'cwd': None}
+        self.assertEqual(usage.shown_window('claude', context), (1_000_000, None))
+        (self.tmp / 'settings.json').write_text('{"autoCompactWindow": 400000}')
+        self.assertEqual(usage.shown_window('claude', context), (400_000, 'set'))
+        (self.tmp / 'settings.json').unlink()
+        (self.tmp / 'none.json').write_text('{"autoCompactWindowsCache": {"claude-haiku-4-6": 400000}}')
+        self.assertEqual(usage.shown_window('claude', context), (400_000, 'tuned'))
+        (self.tmp / 'none.json').write_text('{"lowerAutoWindowAskedOf": ["a"]}')
+        self.assertEqual(usage.shown_window('claude', context), (400_000, 'tuned'))
 
 
 if __name__ == '__main__':
