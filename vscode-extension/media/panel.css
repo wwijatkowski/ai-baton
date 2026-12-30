@@ -166,6 +166,8 @@ button.fold:focus-visible, .recent button.entry:focus-visible { outline: 1px sol
 .meter .track { height: 6px; border-radius: 3px; background: rgba(128, 128, 128, 0.2); overflow: hidden; margin-top: 3px; }
 .meter .fill { height: 100%; border-radius: 3px; }
 
+.compactions { margin: 2px 0; padding-left: 6px; border-left: 2px solid var(--warn); font-weight: 600; }
+
 #tip {
   position: fixed;
   pointer-events: none;

@@ -203,8 +203,7 @@
       // Claude's auto-compact window can be smaller than the model's: the bar then fills up to it. 'tuned' is
       // Anthropic's default for the model, inferred from what Claude Code keeps on disk; 'set' is configured.
       const compactNote = c.auto_compact && `auto-compact window ${c.auto_compact === 'tuned' ? '~' : ''}${fmt(c.window)}`;
-      const meta = [c.model, ago(c.at), compactNote,
-        c.compactions && `compacted ${c.compactions}×`].filter(Boolean).join(' · ');
+      const meta = [c.model, ago(c.at), compactNote].filter(Boolean).join(' · ');
       const fill = pct >= 90 ? 'var(--bad)' : warns(c) || (limit && pct >= limit) ? 'var(--warn)' : 'var(--ok)';
       const name = chatName(c.title, c.session);
       return h('div', { class: 'chat', title: [c.title, c.session && `Conversation ${c.session}`, c.cwd].filter(Boolean).join('\n') },
@@ -218,9 +217,13 @@
         c.compacted
           ? h('div', { class: 'small muted' }, 'Context just compacted; its size shows after the next request.')
           : h('div', { class: 'meter', title: 'Input of the last request: what the model re-reads every turn' },
-            h('div', { class: 'top' }, h('span', null, `Context ${fmt(c.tokens)}${c.window ? ` of ${fmt(c.window)}` : ''}`), h('span', null, pct === null ? '' : `${pct}%`)),
+            h('div', { class: 'top' }, h('span', null, `Context ${fmt(c.tokens)}${c.window ? ` of ${fmt(c.window)}` : ''}`), pct === null
+              ? h('span', { class: 'muted', title: 'AI Baton does not know this model\'s context window, so it cannot show a share or warn' }, 'limit unknown')
+              : h('span', null, `${pct}%`)),
             pct !== null && h('div', { class: 'track' }, h('div', { class: 'fill', style: { width: Math.min(100, pct) + '%', background: fill } }))),
         h('div', { class: 'small muted' }, meta),
+        !!c.compactions && h('div', { class: 'small compactions', title: 'Earlier messages were replaced by a summary, so details may be lost' },
+          `Compacted ${c.compactions}×: older messages are only a summary`),
         warns(c) && h('div', { class: 'warning small' },
           h('span', null, `Every turn re-reads all ${fmt(c.tokens)} tokens, which costs tokens and time. ` +
             `At a good stopping point, ${SHRINK[c.agent] || 'save state and start a fresh conversation'}` +

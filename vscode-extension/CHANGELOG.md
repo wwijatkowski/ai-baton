@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.7 (preview)
+
+- Conversations on Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Mythos 5.2 show their limit, bar and context warning again. AI Baton did not know these models' context window, so it showed only the token count ("Context 204k").
+- New models are recognized without an AI Baton update: their context window is read from the model list Claude Code keeps on your computer. Without that list, a new version gets the window of the closest older one in its family. In the rare case nothing is known, the card says "limit unknown".
+- Compactions have their own highlighted line on the card, instead of being the last item in the small grey text.
+
 ## 0.5.6 (preview)
 
 - Claude Code conversations are measured against Claude Code's auto-compact window, where it compacts the conversation, instead of the model's whole window. Since Claude Code 2.1.334 that window is about 400k tokens on most 1M models ("Autocompact now defaults to 400k tokens"), so a conversation showed about 37% of 1M just before it was compacted and the context warning (default 50%) never came. The card now shows, for example, "Context 300k of 400k" with "auto-compact window ~400k". AI Baton reads the window the way Claude Code resolves it: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, then your settings (`/autocompact` or **Keep 1M** saves there; managed, project and user settings), then Claude Code's tuned default ("~" when inferred). With auto-compaction turned off, or a 1M window kept, the model's window is used as before. A `--autocompact` flag given when starting Claude Code is not saved anywhere and cannot be seen.

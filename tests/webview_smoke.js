@@ -224,7 +224,7 @@ if (!panel.app.all().some((e) => e.className === 'entry' && e.all().some((c) => 
 panel.send({ type: 'state', state: withContexts([context({ session: 's3' })], 0), root: '/p' });
 if (contextWarning()) failures.push('panel: context warning shown although turned off');
 panel.send({ type: 'state', state: withContexts([context({ session: 's4', window: null, tokens: 300000 })]), root: '/p' });
-if (contextWarning() || !chat('Fix the login').textContent.includes('Context 300k') || chat('Fix the login').all().some((e) => e.className === 'track')) {
+if (contextWarning() || !chat('Fix the login').textContent.includes('Context 300k') || !chat('Fix the login').textContent.includes('limit unknown') || chat('Fix the login').all().some((e) => e.className === 'track')) {
   failures.push('panel: unknown window not shown as a plain number');
 }
 panel.send({ type: 'state', state: withContexts([context({ session: 's6', window: 400000, auto_compact: 'tuned', tokens: 300000 })]), root: '/p' });
@@ -232,8 +232,14 @@ if (!chat('Fix the login').textContent.includes('Context 300k of 400k') || !clau
   || !chat('Fix the login').textContent.includes('75%')) {
   failures.push('panel: an auto-compact window is not what the bar measures against');
 }
+// Reported with Opus 5.6: compacted once, 204k of 400k, and neither was noticed.
+panel.send({ type: 'state', state: withContexts([context({ session: 's7', window: 400000, auto_compact: 'tuned', tokens: 204000, compactions: 1 })]), root: '/p' });
+const compactions = () => chat('Fix the login').all().filter((e) => / ?compactions$/.test(e.className || ''));
+if (!contextWarning() || !chat('Fix the login').textContent.includes('51%') || compactions().length !== 1 || !compactions()[0].textContent.includes('Compacted 1×')) {
+  failures.push('panel: a compacted conversation past the threshold lacks its warning or its own compaction line');
+}
 panel.send({ type: 'state', state: withContexts([context({ session: 's5', compacted: true, compactions: 2 })]), root: '/p' });
-if (contextWarning() || !claudeCard().textContent.includes('just compacted') || !claudeCard().textContent.includes('compacted 2×')) {
+if (contextWarning() || !claudeCard().textContent.includes('just compacted') || !claudeCard().textContent.includes('Compacted 2×')) {
   failures.push('panel: a just compacted conversation is not shown as such');
 }
 panel.send({ type: 'state', state: withContexts([1, 2, 3, 4, 5].map((n) => context({ session: `n${n}`, title: `T${n}`, tokens: 1000 }))), root: '/p' });

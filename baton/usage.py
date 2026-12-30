@@ -23,22 +23,26 @@ SOURCES = {
 }
 CLAUDE_CONFIG = Path.home() / '.claude.json'
 CLAUDE_USER_SETTINGS = Path.home() / '.claude' / 'settings.json'
+CLAUDE_CATALOG = Path.home() / '.claude' / 'cache' / 'model-catalog'
 CODEX_TITLES = Path.home() / '.codex' / 'session_index.jsonl'
 MAX_TITLE = 120
 TITLE_KINDS = ('custom-title', 'ai-title')  # Claude's records; one the user gave wins.
 CODEX_KEYS = (b'"token_count"', b'"turn_context"', b'"session_meta"', b'"compacted"')
 FIELDS = ('input', 'cache_read', 'cache_write', 'output')
 CONTEXT_HOURS = 24  # Conversations whose last request is older are not shown in the context list.
-# Claude logs no window size: known model ids only (a dated id like claude-sonnet-4-5-20250929 counts too). Any
-# other model gets no window, so no warning: a guess for a new model could be far off.
+# Claude logs no window size. Claude Code's own model list has it (CLAUDE_CATALOG); this table is for when that list is
+# missing (an older Claude Code, another provider). A dated id like claude-sonnet-4-5-20250929 counts too.
 CLAUDE_WINDOWS = {
-    **dict.fromkeys(('claude-fable-5-1', 'claude-fable-5', 'claude-mythos-5-1', 'claude-mythos-5', 'claude-opus-5-5',
-                     'claude-opus-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-5-5',
-                     'claude-sonnet-5', 'claude-sonnet-4-6', 'claude-haiku-5-5'), 1_000_000),
+    **dict.fromkeys(('claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5', 'claude-mythos-5-2', 'claude-mythos-5-1',
+                     'claude-mythos-5', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8',
+                     'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5',
+                     'claude-sonnet-4-6', 'claude-haiku-5-5'), 1_000_000),
     **dict.fromkeys(('claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-opus-4-5', 'claude-opus-4-1', 'claude-opus-4',
                      'claude-sonnet-4'), 200_000),
 }
 DATED = re.compile(r'^(.*?)(?:-\d{8})?$')
+MODEL_ID = re.compile(r'^[\w.:@\[\]-]{1,200}\Z')
+VERSIONED = re.compile(r'^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?$')
 # Claude Code compacts a conversation at its auto-compact window, which can be smaller than the model's: set with
 # /autocompact (saved as modelSettings.<model>.autoCompactWindow), autoCompactWindow or CLAUDE_CODE_AUTO_COMPACT_WINDOW,
 # or "auto": the size Anthropic tunes per model (about 400k on 1M models since 2.1.334, rolled out gradually).
@@ -267,8 +271,55 @@ def claude_limits():
     return {'claude': limits} if 'primary' in limits or 'secondary' in limits else {}
 
 
-def claude_window(model):
-    return CLAUDE_WINDOWS.get(DATED.match(model or '').group(1))
+def catalog_windows(read=read_json):
+    """Windows by model name from the model lists Claude Code gets from Anthropic and caches; the newest list wins.
+    An internal file: anything unexpected in it is skipped."""
+    try:
+        paths = sorted(CLAUDE_CATALOG.glob('*.json'))
+    except OSError:
+        return {}
+    lists = []
+    for path in paths:
+        try:
+            data = read(path, None)
+            models, fetched = data['catalog']['config']['models'], data.get('fetchedAt')
+        except (AttributeError, KeyError, TypeError, RecursionError):  # The last: absurdly nested JSON.
+            continue
+        if isinstance(models, list):
+            lists.append((fetched if type(fetched) is int else 0, models))  # No date (or NaN, true): the oldest.
+    windows = {}
+    for _, models in sorted(lists, key=lambda item: item[0]):
+        for model in models:
+            runtime = model.get('runtime') if isinstance(model, dict) else None
+            size = runtime.get('max_input_tokens') if isinstance(runtime, dict) else None
+            name = model.get('id') if size else None
+            if type(size) is int and 0 < size <= MAX_TOKENS and isinstance(name, str) and MODEL_ID.match(name):
+                windows[model_key(name)] = size
+    return windows
+
+
+def known_windows(read=read_json):
+    """Every known Claude model's window: Claude Code's own model list over the built-in table."""
+    return {**CLAUDE_WINDOWS, **catalog_windows(read)}
+
+
+def claude_window(model, known=None):
+    """The model's window from `known` (known_windows), else that of the closest older version of its family there, so
+    a release does not hide the bar and the warning. None for an unknown family."""
+    known = known_windows() if known is None else known
+    name = model_key(model)
+    if name in known:
+        return known[name]
+    version = model_version(name)
+    older = [(model_version(k)[1], size) for k, size in known.items()
+             if version and model_version(k) and model_version(k)[0] == version[0] and model_version(k)[1] < version[1]]
+    return max(older)[1] if older else None
+
+
+def model_version(name):
+    """claude-opus-5-6 -> ('opus', (5, 6)); None for any other form."""
+    match = VERSIONED.match(name)
+    return (match.group(1), (int(match.group(2)), int(match.group(3) or 0))) if match else None
 
 
 def model_key(model):
@@ -332,12 +383,12 @@ def managed_settings(read=read_json):
     return found
 
 
-def compact_window(model, cwd, read=read_json):
+def compact_window(model, cwd, read=read_json, window=None):
     """Claude Code's auto-compact window for `model` in folder `cwd`, as (tokens, how it is known) or (None, None)
     when it is the model's own window. `how`: 'set' when configured, 'tuned' when inferred from what Claude Code
     keeps on disk. Order as in Claude Code: auto-compaction turned off; the environment variable; settings (managed,
     local project, project, user; in one file the model's own entry before the general one; "auto" ends the search);
-    then the tuned size. A --autocompact flag or --settings given at start are not saved anywhere and cannot be seen."""
+    then the tuned size (`window`: the model's own, when the caller knows it). A --autocompact flag or --settings given at start are not saved anywhere and cannot be seen."""
     files = [Path(cwd) / '.claude' / name for name in ('settings.local.json', 'settings.json')] if cwd else []
     settings = [managed_settings(read)] + [read(path, None) for path in files + [CLAUDE_USER_SETTINGS]]
     settings = [data for data in settings if isinstance(data, dict)]
@@ -376,19 +427,23 @@ def compact_window(model, cwd, read=read_json):
         return tuned, 'tuned'
     # The tuned size itself stays in Claude Code's memory. Its one-time notice ("Autocompact now defaults to 400k
     # tokens") leaves lowerAutoWindowAskedOf behind whatever the answer: then "auto" means about 400k on 1M models.
-    if config.get('lowerAutoWindowAskedOf') and claude_window(model) == 1_000_000:
+    if config.get('lowerAutoWindowAskedOf') and (window or claude_window(model)) == 1_000_000:
         return LOWER_AUTO_WINDOW, 'tuned'
     return None, None
 
 
-def shown_window(agent, context, read=read_json):
+def shown_window(agent, context, read=read_json, known=None):
     """What a conversation's context is measured against, and how its window is known: for Claude its auto-compact
     window when smaller than the model's ('set' or 'tuned'), else the model's window (None). A tuned window the
     conversation already passed was a wrong guess: the model's is used. A set one stays, the bar full. A model window
-    the conversation passed is wrong too: no window then."""
-    model = context.get('window') or (claude_window(context.get('model')) if agent == 'claude' else None)
+    the conversation passed is wrong too: Claude's next known size is used, else none."""
+    model = context.get('window')
     if agent == 'claude':
-        compact, how = compact_window(context.get('model'), context.get('cwd'), read)
+        known = known_windows(read) if known is None else known
+        model = model or claude_window(context.get('model'), known)
+        if model and context['tokens'] > model:
+            model = min((size for size in known.values() if size >= context['tokens']), default=None)
+        compact, how = compact_window(context.get('model'), context.get('cwd'), read, model)
         if compact and (not model or compact < model) and (how == 'set' or context['tokens'] <= compact):
             return compact, how
     return (model if model and context['tokens'] <= model else None), None
@@ -470,11 +525,11 @@ def contexts(cache, inside=None, hours=CONTEXT_HOURS, titles=None):
             files[path] = read_json(path, None)
         return default if files[path] is None else files[path]
 
-    shown = []
+    shown, known = [], known_windows(read)
     for last, at, agent, context in found.values():
         if context.get('unattended') or last < since or (inside and not inside(context.get('cwd'))):
             continue
-        window, compacts = shown_window(agent, context, read)
+        window, compacts = shown_window(agent, context, read, known)
         title = titles.get(context.get('session'), (None, None))[0]
         shown.append({'agent': agent, 'session': context.get('session'), 'title': title, 'cwd': context.get('cwd') or '',
                       'model': context.get('model'), 'tokens': context['tokens'], 'window': window, 'at': at,
